@@ -1,0 +1,80 @@
+name: Deploy Application
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'app/**'  # Trigger only when application code changes
+  workflow_dispatch:  # Allow manual trigger
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Configure AWS
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+
+    - name: Set ECR Repository URLs
+      id: ecr
+      run: |
+        # Construct ECR repository URLs
+        FRONTEND_REPO="${{ secrets.ECR_REGISTRY }}/${{ secrets.PROJECT_NAME }}-frontend"
+        BACKEND_REPO="${{ secrets.ECR_REGISTRY }}/${{ secrets.PROJECT_NAME }}-backend"
+        echo "frontend_repo=${FRONTEND_REPO}" >> $GITHUB_OUTPUT
+        echo "backend_repo=${BACKEND_REPO}" >> $GITHUB_OUTPUT
+        echo "Using ECR repositories:"
+        echo "Frontend: ${FRONTEND_REPO}"
+        echo "Backend: ${BACKEND_REPO}"
+
+    - name: Login to ECR
+      run: |
+        aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | docker login --username AWS --password-stdin ${{ secrets.ECR_REGISTRY }}
+
+    - name: Build & Push Frontend
+      run: |
+        cd app/frontend
+        docker build -t frontend:latest .
+        docker tag frontend:latest ${{ steps.ecr.outputs.frontend_repo }}:latest
+        docker tag frontend:latest ${{ steps.ecr.outputs.frontend_repo }}:${{ github.sha }}
+        docker push ${{ steps.ecr.outputs.frontend_repo }}:latest
+        docker push ${{ steps.ecr.outputs.frontend_repo }}:${{ github.sha }}
+
+    - name: Build & Push Backend
+      run: |
+        cd app/backend
+        docker build -t backend:latest .
+        docker tag backend:latest ${{ steps.ecr.outputs.backend_repo }}:latest
+        docker tag backend:latest ${{ steps.ecr.outputs.backend_repo }}:${{ github.sha }}
+        docker push ${{ steps.ecr.outputs.backend_repo }}:latest
+        docker push ${{ steps.ecr.outputs.backend_repo }}:${{ github.sha }}
+
+    - name: Force ECS Service Update (Frontend)
+      run: |
+        aws ecs update-service \
+          --cluster ${{ secrets.PROJECT_NAME }}-cluster \
+          --service ${{ secrets.PROJECT_NAME }}-frontend \
+          --force-new-deployment \
+          --region ${{ secrets.AWS_REGION }}
+
+    - name: Force ECS Service Update (Backend)
+      run: |
+        aws ecs update-service \
+          --cluster ${{ secrets.PROJECT_NAME }}-cluster \
+          --service ${{ secrets.PROJECT_NAME }}-backend \
+          --force-new-deployment \
+          --region ${{ secrets.AWS_REGION }}
+
+    - name: Wait for Deployment
+      run: |
+        echo "Waiting for ECS services to stabilize..."
+        aws ecs wait services-stable \
+          --cluster ${{ secrets.PROJECT_NAME }}-cluster \
+          --services ${{ secrets.PROJECT_NAME }}-frontend ${{ secrets.PROJECT_NAME }}-backend \
+          --region ${{ secrets.AWS_REGION }}
